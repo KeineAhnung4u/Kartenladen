@@ -2,8 +2,20 @@ const KEY = 'pokeshop-data-v1';
 const GITHUB_KEY = 'pokeshop-github-config';
 const DB_FILE = 'data.json';
 
-let state = { items: [], sales: [], purchases: [] };
-let view = 'kasse';
+let state = { items: [], sales: [], purchases: [], settings: { taskThresholdWeeks: 4 }, schemaVersion: 0 };
+const SCHEMA_VERSION = 1;
+const STATUS_LABELS = { neu: 'Neuware', normal: 'Normal', rest: 'Restware' };
+const STATUS_ORDER = ['neu', 'normal', 'rest'];
+const VIEWS = [
+  { key: 'taskboard', label: 'Taskboard' },
+  { key: 'kasse', label: 'Kasse' },
+  { key: 'lager', label: 'Lager' },
+  { key: 'ankauf', label: 'Ankauf' },
+  { key: 'statistik', label: 'Statistik' },
+  { key: 'preise', label: 'Preise' },
+  { key: 'settings', label: 'Settings' }
+];
+let view = 'taskboard';
 let cart = [];
 let priceResults = null;
 let priceLoading = false;
@@ -39,6 +51,49 @@ function uid() { return Date.now().toString(36) + Math.random().toString(36).sli
 function eur(n) { return (Math.round((n + Number.EPSILON) * 100) / 100).toFixed(2) + ' €'; }
 function todayStr() { return new Date().toISOString().slice(0, 10); }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+// ============ SCHEMA MIGRATION (additive & backward-compatible) ============
+// Diese Migration fügt nur neue Felder mit Default-Werten hinzu. Bestehende
+// Felder werden nie entfernt oder überschrieben. Eine ältere App-Version kann
+// die migrierten Daten weiterhin laden (sie ignoriert einfach die neuen Felder).
+function daysSince(dateStr) {
+  if (!dateStr) return Infinity;
+  const then = new Date(dateStr + 'T00:00:00');
+  if (isNaN(then.getTime())) return Infinity;
+  const now = new Date(todayStr() + 'T00:00:00');
+  return Math.floor((now - then) / (1000 * 60 * 60 * 24));
+}
+function weeksSince(dateStr) {
+  const d = daysSince(dateStr);
+  return d === Infinity ? Infinity : d / 7;
+}
+
+function migrateState() {
+  if (!state || typeof state !== 'object') state = { items: [], sales: [], purchases: [] };
+  if (!Array.isArray(state.items)) state.items = [];
+  if (!Array.isArray(state.sales)) state.sales = [];
+  if (!Array.isArray(state.purchases)) state.purchases = [];
+  if (!state.settings || typeof state.settings !== 'object') state.settings = {};
+  if (typeof state.settings.taskThresholdWeeks !== 'number' || state.settings.taskThresholdWeeks <= 0) {
+    state.settings.taskThresholdWeeks = 4;
+  }
+  const currentVersion = typeof state.schemaVersion === 'number' ? state.schemaVersion : 0;
+  let changed = currentVersion !== SCHEMA_VERSION;
+  if (currentVersion < 1) {
+    state.items.forEach(item => {
+      if (!STATUS_ORDER.includes(item.status)) {
+        item.status = 'normal';
+        changed = true;
+      }
+      if (!item.statusUpdatedAt) {
+        item.statusUpdatedAt = todayStr();
+        changed = true;
+      }
+    });
+  }
+  state.schemaVersion = SCHEMA_VERSION;
+  return changed;
+}
 
 // ============ GITHUB SYNC ============
 function loadGithubConfig() {
@@ -115,6 +170,7 @@ async function syncFromGithub() {
     if (file && file.exists && file.content) {
       const remote = JSON.parse(file.content);
       state = remote;
+      migrateState();
       localStorage.setItem(KEY, JSON.stringify(state));
       githubConfig.lastSync = new Date().toISOString();
       githubConfig.lastError = null;
@@ -189,6 +245,7 @@ async function load() {
     const raw = localStorage.getItem(KEY);
     if (raw) state = JSON.parse(raw);
   } catch (e) { console.warn('Load failed', e); }
+  if (migrateState()) save();
 }
 
 function showToast(msg) {
@@ -262,7 +319,7 @@ function checkout() {
     id: uid(), date: todayStr(),
     items: cart.map(c => {
       const item = state.items.find(i => i.id === c.itemId);
-      return { itemId: c.itemId, name: item.name, qty: c.qty, price: item.sellPrice };
+      return { itemId: c.itemId, name: item.name, qty: c.qty, price: item.sellPrice, category: item.category };
     }),
     total
   });
@@ -284,7 +341,8 @@ function addItem(form) {
     qty: parseInt(form.qty.value) || 0,
     buyPrice: parseFloat(form.buyPrice.value) || 0,
     sellPrice: parseFloat(form.sellPrice.value) || 0,
-    set: form.set.value, type: form.type.value, rarity: form.rarity.value, subtype: form.subtype.value
+    set: form.set.value, type: form.type.value, rarity: form.rarity.value, subtype: form.subtype.value,
+    status: 'normal', statusUpdatedAt: todayStr()
   });
   save();
   form.reset();
@@ -302,6 +360,14 @@ function deleteItem(id) {
 function updateItemField(id, field, value) {
   const item = state.items.find(i => i.id === id);
   if (!item) return;
+  if (field === 'status') {
+    if (!STATUS_ORDER.includes(value)) return;
+    item.status = value;
+    item.statusUpdatedAt = todayStr();
+    save();
+    render(); // Status betrifft Taskboard/Tag-Farbe -> sofort sichtbar aktualisieren
+    return;
+  }
   if (field === 'name' || field === 'category') item[field] = value;
   else if (field === 'qty') item.qty = Math.max(0, parseInt(value, 10) || 0);
   else item[field] = Math.max(0, parseFloat(value) || 0);
@@ -337,7 +403,7 @@ function addPurchase(form) {
         id: uid(), name, category: form.pcategory.value, qty,
         buyPrice: price > 0 ? price / qty : 0, sellPrice: 0,
         set: tags.set, type: tags.type, rarity: tags.rarity, subtype: tags.subtype,
-        filterTags: tags
+        filterTags: tags, status: 'normal', statusUpdatedAt: todayStr()
       });
     }
   }
@@ -383,6 +449,34 @@ function topSellers() {
   const map = {};
   state.sales.forEach(s => s.items.forEach(i => { map[i.name] = (map[i.name] || 0) + i.qty; }));
   return Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 5);
+}
+
+// Verkaufsstatistik pro Kategorie. Ältere Verkäufe (vor diesem Update) haben
+// noch kein "category"-Feld -> werden unter 'unbekannt' zusammengefasst,
+// statt Fehler zu werfen oder Daten zu verlieren.
+function salesByCategory() {
+  const map = {};
+  state.sales.forEach(s => s.items.forEach(i => {
+    const cat = i.category || 'unbekannt';
+    if (!map[cat]) map[cat] = { qty: 0, revenue: 0 };
+    map[cat].qty += i.qty;
+    map[cat].revenue += (i.price || 0) * i.qty;
+  }));
+  return Object.entries(map)
+    .map(([cat, v]) => ({ category: cat, qty: v.qty, revenue: v.revenue }))
+    .sort((a, b) => b.qty - a.qty);
+}
+
+// ============ TASKBOARD ============
+// Liefert alle Artikel, deren Status seit mindestens `thresholdWeeks` nicht
+// aktualisiert wurde, sortiert nach "am längsten unverändert" zuerst.
+function getTaskItems(thresholdWeeks) {
+  const threshold = typeof thresholdWeeks === 'number' && thresholdWeeks > 0
+    ? thresholdWeeks
+    : (state.settings && state.settings.taskThresholdWeeks) || 4;
+  return state.items
+    .filter(item => weeksSince(item.statusUpdatedAt) >= threshold)
+    .sort((a, b) => weeksSince(b.statusUpdatedAt) - weeksSince(a.statusUpdatedAt));
 }
 
 async function loadApiFilterOptions() {
@@ -644,14 +738,15 @@ function render() {
       <div id="sync-status" class="sync-status ${syncClass}">${syncText}</div>
     </div>
     <div class="tabs">
-      ${['kasse', 'lager', 'ankauf', 'statistik', 'preise', 'settings'].map((v, i) =>
-        `<button class="tab ${view === v ? 'active' : ''}" data-view="${v}">${i + 1}. ${v.charAt(0).toUpperCase() + v.slice(1)}</button>`
+      ${VIEWS.map((v, i) =>
+        `<button class="tab ${view === v.key ? 'active' : ''}" data-view="${v.key}">${i + 1}. ${v.label}${v.key === 'taskboard' && getTaskItems().length > 0 ? ` (${getTaskItems().length})` : ''}</button>`
       ).join('')}
     </div>
     <div id="content"></div>`;
   app.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => { view = t.dataset.view; render(); }));
   const content = document.getElementById('content');
-  if (view === 'kasse') content.innerHTML = renderKasse();
+  if (view === 'taskboard') content.innerHTML = renderTaskboard();
+  else if (view === 'kasse') content.innerHTML = renderKasse();
   else if (view === 'lager') content.innerHTML = renderLager();
   else if (view === 'ankauf') content.innerHTML = renderAnkauf();
   else if (view === 'statistik') content.innerHTML = renderStatistik();
@@ -667,6 +762,42 @@ function render() {
       }
     });
   }
+}
+
+function statusTagClass(status) {
+  return { neu: 'tag-status-neu', normal: 'tag-status-normal', rest: 'tag-status-rest' }[status] || 'tag-status-normal';
+}
+
+function renderStatusSelect(item) {
+  return `<select data-edit="${item.id}" data-field="status">
+    ${STATUS_ORDER.map(s => `<option value="${s}" ${item.status === s ? 'selected' : ''}>${STATUS_LABELS[s]}</option>`).join('')}
+  </select>`;
+}
+
+function renderTaskboard() {
+  const threshold = (state.settings && state.settings.taskThresholdWeeks) || 4;
+  const tasks = getTaskItems(threshold);
+  return `
+  <div class="card">
+    <h2>Zu überprüfen (Status seit ≥ ${threshold} Wochen unverändert)</h2>
+    <p class="muted" style="font-size:12px;margin-bottom:12px;">
+      Schwelle einstellbar unter Settings. Sobald der Status hier geändert wird, verschwindet der Artikel wieder aus dieser Liste.
+    </p>
+    ${tasks.length === 0 ? '<div class="empty">Nichts zu tun — alle Status sind aktuell. 🎉</div>' :
+    `<table><thead><tr><th>Artikel</th><th>Kat.</th><th>Aktueller Status</th><th>Seit</th><th>Neuer Status</th></tr></thead><tbody>
+    ${tasks.map(i => {
+      const weeks = weeksSince(i.statusUpdatedAt);
+      const weeksLabel = weeks === Infinity ? 'unbekannt' : `${Math.floor(weeks)} Wo.`;
+      return `<tr>
+        <td>${esc(i.name)}</td>
+        <td><span class="tag tag-cat">${catLabel(i.category)}</span></td>
+        <td><span class="tag ${statusTagClass(i.status)}">${STATUS_LABELS[i.status] || i.status}</span></td>
+        <td>${weeksLabel}</td>
+        <td>${renderStatusSelect(i)}</td>
+      </tr>`;
+    }).join('')}
+    </tbody></table>`}
+  </div>`;
 }
 
 function renderKasse() {
@@ -699,7 +830,7 @@ function renderKasse() {
       ${filtered.map(i => `
         <tr>
           <td><div>${esc(i.name)}</div>${(() => { const meta = getFilterTagSummary(i); return meta ? `<div class="muted" style="font-size:11px;margin-top:2px;">${esc(meta)}</div>` : ''; })()}</td>
-          <td><span class="tag tag-cat">${catLabel(i.category)}</span></td>
+          <td><span class="tag tag-cat">${catLabel(i.category)}</span> <span class="tag ${statusTagClass(i.status)}">${STATUS_LABELS[i.status] || i.status}</span></td>
           <td>${i.qty}</td>
           <td><span class="tag tag-price">${eur(i.sellPrice)}</span></td>
           <td><button data-add="${i.id}">+</button></td>
@@ -779,7 +910,7 @@ function renderLager() {
       <div class="field"><select class="search-input" data-lager-filter="subtype"><option value="">Alle Subtypes</option>${apiFilterOptions.subtypes.map(opt => `<option value="${esc(opt)}" ${searchState.lagerSubtype === opt ? 'selected' : ''}>${esc(opt)}</option>`).join('')}</select></div>
     </div>
     ${filtered.length === 0 ? '<div class="empty">Keine Artikel</div>' :
-    `<table><thead><tr><th>Name</th><th>Kat.</th><th>Menge</th><th>EK</th><th>VK</th><th></th></tr></thead><tbody>
+    `<table><thead><tr><th>Name</th><th>Kat.</th><th>Status</th><th>Menge</th><th>EK</th><th>VK</th><th></th></tr></thead><tbody>
     ${filtered.map(i => `
       <tr>
         <td>
@@ -791,6 +922,7 @@ function renderLager() {
           <option value="single" ${i.category === 'single' ? 'selected' : ''}>Einzelkarte</option>
           <option value="merch" ${i.category === 'merch' ? 'selected' : ''}>Merch</option>
         </select></td>
+        <td style="max-width:110px;">${renderStatusSelect(i)}</td>
         <td style="max-width:70px;"><input data-edit="${i.id}" data-field="qty" type="number" value="${i.qty}" ${i.qty <= 2 ? 'style="color:#e88;"' : ''}></td>
         <td style="max-width:90px;"><input data-edit="${i.id}" data-field="buyPrice" type="number" step="0.01" value="${i.buyPrice}"></td>
         <td style="max-width:90px;"><input data-edit="${i.id}" data-field="sellPrice" type="number" step="0.01" value="${i.sellPrice}"></td>
@@ -861,6 +993,7 @@ function renderStatistik() {
   const days = salesByDay();
   const maxVal = Math.max(1, ...days.map(d => d.total));
   const sellers = topSellers();
+  const byCategory = salesByCategory();
   return `
   <div class="stat-grid">
     <div class="stat"><div class="lbl">Umsatz</div><div class="val gold">${eur(t.revenue)}</div></div>
@@ -884,6 +1017,13 @@ function renderStatistik() {
     `<table><thead><tr><th>Artikel</th><th>Verkauft</th></tr></thead><tbody>
     ${sellers.map(([name, qty]) => `<tr><td>${esc(name)}</td><td>${qty}×</td></tr>`).join('')}
     </tbody></table>`}
+  </div>
+  <div class="card">
+    <h2>Verkäufe nach Kategorie</h2>
+    ${byCategory.length === 0 ? '<div class="empty">Noch keine Verkäufe.</div>' :
+    `<table><thead><tr><th>Kategorie</th><th>Verkauft</th><th>Umsatz</th></tr></thead><tbody>
+    ${byCategory.map(c => `<tr><td>${c.category === 'unbekannt' ? '<span class="muted">Unbekannt (vor Update)</span>' : esc(catLabel(c.category))}</td><td>${c.qty}×</td><td>${eur(c.revenue)}</td></tr>`).join('')}
+    </tbody></table>`}
   </div>`;
 }
 
@@ -900,7 +1040,7 @@ function addCardToStock(card) {
       subtype: (existing.filterTags && existing.filterTags.subtype) || (card.subtype || '')
     };
   } else {
-    state.items.push({ id: uid(), name, category: 'single', qty: 1, buyPrice: 0, sellPrice: 0, filterTags: { set: card.set || '', type: card.type || '', rarity: card.rarity || '', subtype: card.subtype || '' } });
+    state.items.push({ id: uid(), name, category: 'single', qty: 1, buyPrice: 0, sellPrice: 0, filterTags: { set: card.set || '', type: card.type || '', rarity: card.rarity || '', subtype: card.subtype || '' }, status: 'normal', statusUpdatedAt: todayStr() });
   }
   save();
   render();
@@ -995,7 +1135,21 @@ function renderPreise() {
 }
 
 function renderSettings() {
+  const threshold = (state.settings && state.settings.taskThresholdWeeks) || 4;
   return `
+  <div class="card">
+    <h2>Taskboard</h2>
+    <form id="taskSettingsForm" class="row">
+      <div class="field" style="max-width:160px;">
+        <label>Prüf-Intervall (Wochen)</label>
+        <input name="taskThresholdWeeks" type="number" min="1" max="52" value="${threshold}">
+      </div>
+      <button type="submit" class="btn-gold">Speichern</button>
+    </form>
+    <div class="settings-info" style="margin-top:10px;">
+      Artikel, deren Status länger als dieser Zeitraum nicht geändert wurde, tauchen im Taskboard zur Überprüfung auf.
+    </div>
+  </div>
   <div class="card">
     <h2>GitHub Sync</h2>
     <form id="githubForm">
@@ -1022,7 +1176,8 @@ function buildTextBackup() {
   const lines = ['Pokeshop Backup', `Exported: ${new Date().toISOString()}`, ''];
   state.items.forEach(item => {
     const extra = item.filterTags ? `\t${JSON.stringify(item.filterTags)}` : '\t';
-    lines.push(`${item.name}\t${item.category}\t${item.qty}\t${item.buyPrice}\t${item.sellPrice}${extra}`);
+    const status = `\t${item.status || 'normal'}\t${item.statusUpdatedAt || todayStr()}`;
+    lines.push(`${item.name}\t${item.category}\t${item.qty}\t${item.buyPrice}\t${item.sellPrice}${extra}${status}`);
   });
   return lines.join('\n');
 }
@@ -1051,7 +1206,9 @@ async function importBackup(file) {
       if (parts.length >= 5) {
         const [name, category, qty, buyPrice, sellPrice] = parts;
         const extra = parts[5] ? JSON.parse(parts[5]) : null;
-        importedItems.push({ id: uid(), name, category, qty: parseInt(qty, 10) || 0, buyPrice: parseFloat(buyPrice) || 0, sellPrice: parseFloat(sellPrice) || 0, filterTags: extra || {} });
+        const status = STATUS_ORDER.includes(parts[6]) ? parts[6] : 'normal';
+        const statusUpdatedAt = parts[7] || todayStr();
+        importedItems.push({ id: uid(), name, category, qty: parseInt(qty, 10) || 0, buyPrice: parseFloat(buyPrice) || 0, sellPrice: parseFloat(sellPrice) || 0, filterTags: extra || {}, status, statusUpdatedAt });
       }
     }
     state.items = importedItems;
@@ -1168,6 +1325,19 @@ function attachHandlers() {
   }
   document.querySelectorAll('[data-price-suggestion]').forEach(btn => btn.addEventListener('click', () => selectPriceSuggestion(btn.dataset.priceSuggestion)));
 
+  const taskSettingsForm = document.getElementById('taskSettingsForm');
+  if (taskSettingsForm) {
+    taskSettingsForm.addEventListener('submit', e => {
+      e.preventDefault();
+      const raw = parseInt(e.target.taskThresholdWeeks.value, 10);
+      const weeks = (!isNaN(raw) && raw >= 1 && raw <= 52) ? raw : 4;
+      if (!state.settings) state.settings = {};
+      state.settings.taskThresholdWeeks = weeks;
+      save();
+      showToast('Gespeichert');
+      render();
+    });
+  }
   const githubForm = document.getElementById('githubForm');
   if (githubForm) {
     githubForm.addEventListener('submit', async e => {
@@ -1199,8 +1369,9 @@ function attachHandlers() {
 
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-  if (e.key >= '1' && e.key <= '6') {
-    view = ['kasse', 'lager', 'ankauf', 'statistik', 'preise', 'settings'][parseInt(e.key) - 1];
+  const idx = parseInt(e.key, 10) - 1;
+  if (idx >= 0 && idx < VIEWS.length) {
+    view = VIEWS[idx].key;
     render();
   }
 });
